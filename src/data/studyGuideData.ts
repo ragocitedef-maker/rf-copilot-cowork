@@ -23,9 +23,9 @@ export const STUDY_CONCEPT_MAP: ConceptMapRow[] = [
   {
     conceptoLibro: 'Evaluación de Sistemas IA (Eval-Driven Development)',
     implementacionRfCopilot:
-      'Suite automatizada npm run test:gandalf con las 4 Pruebas (503, Skills, HITL/422, 429->200 + Anti-Leak)',
+      'Suites npm run test:gandalf (4 Pruebas + HTTP 429->200 + Kill-Switch) y npm run test:ollama (inferencia viva 127.0.0.1:11434)',
     porQueImporta:
-      'Un sistema con LLM no se valida solo "viéndolo responder"; exige aserciones determinísticas de seguridad, formato y resiliencia.',
+      'Un sistema con LLM no se valida solo "viéndolo responder"; exige aserciones determinísticas de seguridad, formato, resiliencia y corrida real.',
   },
   {
     conceptoLibro: 'Adaptation Ladder (Prompt -> RAG -> Tools -> Fine-Tuning)',
@@ -49,11 +49,11 @@ export const STUDY_CONCEPT_MAP: ConceptMapRow[] = [
       'Evita el colapso de atención ("lost in the middle"), baja costos/latencia >90% y conserva trazabilidad inmutable.',
   },
   {
-    conceptoLibro: 'Guardrails, Routing, Cost Engineering & Observability',
+    conceptoLibro: 'Guardrails, Routing, Ciberseguridad & Kill-Switch',
     implementacionRfCopilot:
-      'k_max=3, detector SHA-256, presupuesto 25k tok, freno HITL interrupt(), HTTP 422 y fallback Ollama->Groq->OpenRouter->HF',
+      'RecursionLimit=3, timeout 30s, Kill-Switch UI (/api/cowork/kill-switch), matriz 4 vectores, HTTP 422, traza ReAct y fallback multi-proveedor',
     porQueImporta:
-      'Acota el peor escenario en tiempo/dinero, impide bucles infinitos y bloquea escrituras físicas peligrosas en hardware RF.',
+      'Acota tiempo/costo, permite aborto inmediato ante bucles o incidentes, blinda los 4 vectores agénticos y protege el hardware RF.',
   },
   {
     conceptoLibro: 'Finetuning (QLoRA / DPO) & Quantized Edge Inference',
@@ -195,15 +195,20 @@ export const STUDY_MODULES: StudyModule[] = [
           'La Fase 1 devuelve HITL_DIFF_CARD con tabla Antes vs Después y JSON Patch sin mutar rf://hardware/*. Solo tras POST /cowork/approve explícito se ejecuta la mutación.',
       },
       {
-        termino: 'Trazabilidad en Dos Etapas con SHA-256',
+        termino: 'Trazabilidad ReAct Cruda + Doble Etapa SHA-256',
         explicacion:
-          'audit_trace.jsonl registra HITL_PROPOSAL_CREATED y luego MCP_TOOL_COMMITTED (o CANCELLED_BY_HUMAN) junto con operator_id y el hash SHA-256 del estado resultante.',
+          'Expone la traza verbatim THOUGHT -> ACTION -> OBSERVATION -> FINAL ANSWER (Sección 3.2) y sella en audit_trace.jsonl HITL_PROPOSAL_CREATED -> MCP_TOOL_COMMITTED o KILL_SWITCH_ABORTED con hash SHA-256.',
+      },
+      {
+        termino: 'Kill-Switch Explícito y Matriz de Ciberseguridad (4 Vectores)',
+        explicacion:
+          'Botón Kill-Switch con AbortController + POST /api/cowork/kill-switch (aborta corridas activas), sumado a blindaje contra Data Poisoning en Skills, recursos de solo lectura, bucle/DoS (RecursionLimit=3, timeout 30s) y fuga de secretos.',
       },
     ],
     ejemploEnTuApp:
-      'Al solicitar f_pfd=10 MHz (Prueba 3B), la app bloquea el flujo con SAFETY_GUARD_BLOCKED; al aprobar un cambio válido (Prueba 3A), el hash SHA-256 queda sellado en audit_trace.jsonl.',
+      'Al solicitar f_pfd=10 MHz (Prueba 3B) bloquea con HTTP 422; al presionar Kill-Switch limpia checkpoints y sella KILL_SWITCH_ABORTED en audit_trace.jsonl con 0 mutaciones.',
     trampaComun:
-      'Mostrar un modal genérico de "¿Está seguro?" sin exhibir los valores numéricos exactos ni el diff campo por campo antes de escribir.',
+      'Confiar únicamente en un botón de rechazo HITL sin ofrecer un Kill-Switch inmediato para abortar corridas colgadas o excedidas en timeout.',
   },
   {
     numero: 6,
@@ -229,9 +234,9 @@ export const STUDY_MODULES: StudyModule[] = [
       },
     ],
     ejemploEnTuApp:
-      'Ejecutando npm run test:gandalf se levanta un servidor aislado con traza temporal y gateway simulado 503->429->200, validando las 4 Pruebas (100/100) en segundos.',
+      'npm run test:gandalf audita 503->429->200 + ReAct + Kill-Switch (100/100); npm run test:ollama valida inferencia real viva con ollama/qwen2.5:0.5b en 127.0.0.1:11434 ahorrando 4.433 tokens/turno ($0 USD).',
     trampaComun:
-      'Evaluar un agente mirando solamente un ejemplo feliz manual sin testear desconexiones de herramientas, límites físicos ni fugas de secretos.',
+      'Evaluar un agente mirando solo simulaciones offline sin verificar una corrida real viva contra el servidor local en :11434 ni probar fugas de secretos.',
   },
   {
     numero: 7,
@@ -313,5 +318,15 @@ export const STUDY_QUIZ: QuizItem[] = [
     pregunta: '10. ¿Qué cuidado hay que tener al podar vocabulario en Qwen2.5-3B para español?',
     respuestaModelo:
       'Validar tokens con tok.decode([idx]) para no perder vocales con tilde codificadas en byte-level BPE, soportar merges como lista o texto al reindexar tokenizer.json y actualizar config.vocab_size junto con tie_word_embeddings.',
+  },
+  {
+    pregunta: '11. ¿Qué diferencia hay entre el rechazo HITL y el botón Kill-Switch?',
+    respuestaModelo:
+      'El rechazo HITL decide sobre una propuesta ya calculada en HITL_INTERRUPT_WAIT; el Kill-Switch (AbortController + POST /api/cowork/kill-switch) interrumpe de inmediato una corrida activa o atascada dentro de RecursionLimit=3 / timeout 30s y sella KILL_SWITCH_ABORTED sin mutar hardware.',
+  },
+  {
+    pregunta: '12. ¿Cuáles son los 4 vectores de la Matriz de Ciberseguridad Agéntica y qué ahorro empírico logra Ollama local?',
+    respuestaModelo:
+      '1) Data Poisoning en Skills (frontmatter + HTTP 422), 2) Recursos/SQL solo lectura (rf://* separado de Tools), 3) Bucles/DoS (RecursionLimit=3, timeout 30s, Kill-Switch), 4) Anti-Leak (.env excluido). Con Ollama vivo (qwen2.5:0.5b en 127.0.0.1:11434) ahorra 4.433 tokens/turno (91%) y ~$0,0133 USD/turno a costo $0 USD.',
   },
 ];

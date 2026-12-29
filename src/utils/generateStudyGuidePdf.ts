@@ -179,7 +179,7 @@ export async function generateStudyGuidePdf(returnBuffer = false): Promise<Array
   // =========================================================================
   addSectionHeader(
     'Módulo 8 · Autoevaluación y Defensa Técnica',
-    '10 Preguntas Clave de Cátedra con Respuesta Modelo',
+    '12 Preguntas Clave de Cátedra con Respuesta Modelo',
     true,
   );
   addParagraph(

@@ -578,3 +578,79 @@ export const DEV_TOOLS_COMPARISON_E2 = [
     limitacion: 'Exige definir contratos JSON estrictos antes de codificar la interfaz.',
   },
 ];
+
+export const FALLBACK_OLLAMA_TO_GROQ_LOG_E2 = `[1/3] POST /cowork/intent {selected_ids:["adf4360-1"], f_lo_target_mhz:2450.0}
+[2/3] [LLM Router] Intento #1 -> ollama (127.0.0.1:11434/v1)
+      FALLO HTTP 503: Ollama daemon offline -> Conmutacion automatica activada
+[3/3] [LLM Router] Intento #2 -> groq (https://api.groq.com/openai/v1 · TLS 1.3)
+      OK HTTP 200 -> provider_used="groq/llama-3.1-8b-instant" | skill_version="2.0.0"
+      fallback_attempts: ollama:fallback_http_503 -> groq:ok`;
+
+export const SKILL_COMPATIBILITY_POLICY_E2 = [
+  {
+    componente: 'Orquestador API (server.ts / multi_provider_router.py)',
+    version: '2.1.0',
+    regla: 'Exige Skills SemVer ^2.0.0 (major == 2); rechazo HTTP 409 SKILL_VERSION_INCOMPATIBLE.',
+  },
+  {
+    componente: 'skills/spi-pll-config/SKILL.md',
+    version: '2.0.0',
+    regla: 'Compatible (^2.0.0) · Tool calc_and_stage_adf4360_spi + RFC 6902.',
+  },
+  {
+    componente: 'skills/iq-constellation-diag/SKILL.md',
+    version: '2.0.0',
+    regla: 'Compatible (^2.0.0) · Tool diagnose_and_stage_iq_cal (LO <= -10 dBm).',
+  },
+  {
+    componente: 'skills/vhdl-timing-verify/SKILL.md',
+    version: '2.0.0',
+    regla: 'Compatible (^2.0.0) · Tool verify_and_stage_vhdl_clocking (50 MHz).',
+  },
+  {
+    componente: 'Endpoint de Auditoría SemVer',
+    version: 'GET /api/skills/compatibility',
+    regla: 'Retorna versión del orquestador, rango requerido y compatibilidad por archivo.',
+  },
+];
+
+export const SUPPLY_CHAIN_SECURITY_E2 = [
+  {
+    control: 'Gestión de Secretos (Zero .env en Git/ZIP)',
+    implementacion:
+      'Inyección por variables de entorno en contenedores seguros (Docker Secrets / HashiCorp Vault / KMS); .env* excluido en .gitignore y collectWebPrototypeSources().',
+  },
+  {
+    control: 'Cifrado en Tránsito (TLS 1.2+/1.3)',
+    implementacion:
+      'server.ts y multi_provider_router.py rechazan URLs http:// para proveedores LLM remotos no-loopback (solo https:// TLS). Excepción explícita únicamente en dev con ALLOW_INSECURE_REMOTE_HTTP=true.',
+  },
+  {
+    control: 'Rotación y Principio de Mínimo Privilegio',
+    implementacion:
+      'Claves por proveedor con scopes de inferencia únicamente (sin permisos de facturación/admin), rotación trimestral y detección de placeholders MY_*.',
+  },
+];
+
+export const MULTI_OPERATOR_COLLAB_E2 = [
+  {
+    capa: 'Canal en Tiempo Real',
+    detalle: 'WebSocket nativo (ws) montado en Express (/ws/cowork) con reconexión automática e idempotencia.',
+  },
+  {
+    capa: 'Presencia & Sincronización HITL',
+    detalle: 'Eventos presence:update, hitl:staged, hitl:resolved, killswitch:triggered y hardware:updated.',
+  },
+  {
+    capa: 'Bloqueo Exclusivo por Recurso',
+    detalle: 'POST /api/cowork/locks/acquire|release (TTL 5 min); otros operadores reciben HTTP 409 RESOURCE_LOCKED.',
+  },
+  {
+    capa: 'Auditoría de Concurrencia',
+    detalle: 'Eventos RESOURCE_LOCK_ACQUIRED y RESOURCE_LOCK_RELEASED persistidos con SHA-256 en audit_trace.jsonl.',
+  },
+];
+
+export const PYTEST_SUITE_SUMMARY_E2 =
+  'tests/test_mcp_server.py (npm run test:python · compatible con pytest y unittest): valida los 4 recursos rf://hardware/*, JSON Patch RFC 6902 exacto de calc_and_stage_adf4360_spi (2450 MHz -> N_Latch 0x026422), freno HITL aprobar/rechazar + SHA-256 en audit_trace.jsonl, divisor VHDL válido/inválido, bloqueo MCP_ENABLED=false y validación Pydantic.';
+

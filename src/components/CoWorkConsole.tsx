@@ -5,6 +5,7 @@ import {
   Cpu,
   History,
   Layers,
+  Lock,
   OctagonX,
   Power,
   RotateCcw,
@@ -12,6 +13,8 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Unlock,
+  Users,
   XCircle,
 } from 'lucide-react';
 
@@ -55,11 +58,33 @@ interface AuditEntry {
   state_hash?: string;
 }
 
+interface ConnectedOperator {
+  client_id: string;
+  operator_id: string;
+  connected_at: string;
+}
+
+interface ResourceLock {
+  resource_key: ResourceKey;
+  operator_id: string;
+  acquired_at: string;
+  expires_at: string;
+}
+
+interface SkillCompatSummary {
+  orchestrator_version: string;
+  required_range: string;
+  all_compatible: boolean;
+  skills: Array<{ id: string; version: string | null; compatible: boolean }>;
+}
+
 interface HitlStageResponse {
   status: 'HITL_INTERRUPT_WAIT';
   checkpoint_id: string;
   resource_uri: string;
   skill_loaded: string;
+  skill_version?: string | null;
+  orchestrator_version?: string;
   candidate_skills?: string[];
   multi_domain_warning?: string | null;
   skill_markdown: string;
@@ -137,6 +162,10 @@ export function CoWorkConsole() {
   );
 
   const [operatorId, setOperatorId] = useState<string>('sergio.rago@citedef.gob.ar');
+  const [operators, setOperators] = useState<ConnectedOperator[]>([]);
+  const [locks, setLocks] = useState<ResourceLock[]>([]);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [skillCompat, setSkillCompat] = useState<SkillCompatSummary | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [stagedHitl, setStagedHitl] = useState<HitlStageResponse | null>(null);
   const [statusMessage, setStatusMessage] = useState<{
@@ -144,12 +173,15 @@ export function CoWorkConsole() {
     text: string;
   } | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [statusRes, resourcesRes] = await Promise.all([
+      const [statusRes, resourcesRes, locksRes, compatRes] = await Promise.all([
         fetch('/api/mcp/status'),
         fetch('/api/mcp/resources'),
+        fetch('/api/cowork/locks'),
+        fetch('/api/skills/compatibility'),
       ]);
       if (statusRes.ok) {
         const sData = (await statusRes.json()) as {
@@ -169,6 +201,18 @@ export function CoWorkConsole() {
         setHardware(rData.hardware || {});
         setAuditTrace(rData.audit_trace || []);
       }
+      if (locksRes.ok) {
+        const lData = (await locksRes.json()) as {
+          locks: ResourceLock[];
+          operators: ConnectedOperator[];
+        };
+        setLocks(lData.locks || []);
+        setOperators(lData.operators || []);
+      }
+      if (compatRes.ok) {
+        const cData = (await compatRes.json()) as SkillCompatSummary;
+        setSkillCompat(cData);
+      }
     } catch {
       setStatusMessage({
         kind: 'error',
@@ -180,6 +224,114 @@ export function CoWorkConsole() {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    let closedByEffect = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectWs = () => {
+      if (closedByEffect) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(
+        `${protocol}//${window.location.host}/ws/cowork?operator_id=${encodeURIComponent(
+          operatorId.trim() || 'sergio.rago@citedef.gob.ar',
+        )}`,
+      );
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        if (!closedByEffect) setWsConnected(true);
+      };
+
+      socket.onmessage = (ev) => {
+        if (closedByEffect) return;
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            event: string;
+            payload: Record<string, unknown>;
+          };
+          if (msg.event === 'session:init') {
+            if (Array.isArray(msg.payload.operators)) {
+              setOperators(msg.payload.operators as ConnectedOperator[]);
+            }
+            if (Array.isArray(msg.payload.locks)) {
+              setLocks(msg.payload.locks as ResourceLock[]);
+            }
+            if (msg.payload.hardware && typeof msg.payload.hardware === 'object') {
+              setHardware(msg.payload.hardware as Record<string, Record<string, unknown>>);
+            }
+          } else if (msg.event === 'presence:update') {
+            if (Array.isArray(msg.payload.operators)) {
+              setOperators(msg.payload.operators as ConnectedOperator[]);
+            }
+          } else if (msg.event === 'lock:update') {
+            if (Array.isArray(msg.payload.locks)) {
+              setLocks(msg.payload.locks as ResourceLock[]);
+            }
+          } else if (msg.event === 'hardware:updated') {
+            if (msg.payload.hardware && typeof msg.payload.hardware === 'object') {
+              setHardware(msg.payload.hardware as Record<string, Record<string, unknown>>);
+            }
+          } else if (msg.event === 'hitl:staged') {
+            const prop = msg.payload.proposal as HitlStageResponse | undefined;
+            if (prop?.checkpoint_id) {
+              setStagedHitl((curr) =>
+                curr?.checkpoint_id === prop.checkpoint_id ? curr : prop,
+              );
+              void refreshAll();
+            }
+          } else if (msg.event === 'hitl:resolved') {
+            const pid = String(msg.payload.proposal_id || '');
+            setStagedHitl((curr) => (curr && curr.checkpoint_id === pid ? null : curr));
+            if (msg.payload.hardware && typeof msg.payload.hardware === 'object') {
+              setHardware(msg.payload.hardware as Record<string, Record<string, unknown>>);
+            }
+            void refreshAll();
+          } else if (msg.event === 'killswitch:triggered') {
+            setStagedHitl(null);
+            setIsLoading(false);
+            void refreshAll();
+          }
+        } catch {
+          // Ignore malformed WS frame
+        }
+      };
+
+      socket.onclose = () => {
+        if (closedByEffect) return;
+        setWsConnected(false);
+        reconnectTimer = setTimeout(connectWs, 3000);
+      };
+
+      socket.onerror = () => {
+        socket.close();
+      };
+    };
+
+    connectWs();
+
+    return () => {
+      closedByEffect = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+    // Reconnect only on mount/unmount; operator name updates are pushed via operator:identify
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshAll]);
+
+  useEffect(() => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          event: 'operator:identify',
+          operator_id: operatorId.trim() || 'sergio.rago@citedef.gob.ar',
+        }),
+      );
+    }
+  }, [operatorId]);
 
   const parsedConstraints = useMemo(() => {
     try {
@@ -195,10 +347,48 @@ export function CoWorkConsole() {
       selected_ids: selectedIds,
       current_view: currentView,
       human_intent: humanIntent,
+      operator_id: operatorId.trim() || 'sergio.rago@citedef.gob.ar',
       constraints: parsedConstraints,
     }),
-    [selectedIds, currentView, humanIntent, parsedConstraints],
+    [selectedIds, currentView, humanIntent, operatorId, parsedConstraints],
   );
+
+  const handleToggleLock = async (resourceKey: ResourceKey) => {
+    const cleanOp = operatorId.trim() || 'sergio.rago@citedef.gob.ar';
+    const existing = locks.find((l) => l.resource_key === resourceKey);
+    const endpoint =
+      existing && existing.operator_id === cleanOp
+        ? '/api/cowork/locks/release'
+        : '/api/cowork/locks/acquire';
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resource_key: resourceKey, operator_id: cleanOp }),
+      });
+      const data = (await res.json()) as { error?: string; message?: string; locks?: ResourceLock[] };
+      if (!res.ok) {
+        setStatusMessage({
+          kind: 'error',
+          text: `HTTP ${res.status} (${data.error || 'LOCK_ERROR'}): ${data.message || 'No se pudo modificar el bloqueo.'}`,
+        });
+        return;
+      }
+      if (Array.isArray(data.locks)) setLocks(data.locks);
+      setStatusMessage({
+        kind: 'info',
+        text:
+          endpoint.endsWith('/acquire')
+            ? `Recurso rf://hardware/${resourceKey} bloqueado en exclusiva por ${cleanOp} (TTL 5 min).`
+            : `Bloqueo liberado sobre rf://hardware/${resourceKey} por ${cleanOp}.`,
+      });
+    } catch {
+      setStatusMessage({
+        kind: 'error',
+        text: 'Error de red al gestionar bloqueo de recurso.',
+      });
+    }
+  };
 
   const toggleResource = (id: ResourceKey) => {
     setSelectedIds((prev) => {
@@ -514,12 +704,48 @@ export function CoWorkConsole() {
         </div>
       )}
 
-      {/* PASO 1: Recursos Vivos MCP (Selección Contextual, cero botones ciegos) */}
+      {/* Barra de Sesión Colaborativa Multi-Operador (WebSocket /ws/cowork) & Compatibilidad SemVer */}
+      <div className="border border-slate-200 bg-slate-50/70 rounded-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
+            <Users className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+            <span>Sesión Colaborativa ({wsConnected ? 'WS activo' : 'reconectando'})</span>
+          </span>
+          <span className="font-mono text-slate-600">
+            {operators.length > 0
+              ? `${operators.length} operador(es): ${Array.from(
+                  new Set(operators.map((o) => o.operator_id)),
+                ).join(', ')}`
+              : operatorId}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-600">
+          {skillCompat && (
+            <span className={skillCompat.all_compatible ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'}>
+              SemVer Orq v{skillCompat.orchestrator_version} ({skillCompat.required_range}) ·{' '}
+              {skillCompat.skills.length} Skills {skillCompat.all_compatible ? 'compatibles' : 'incompatibles'}
+            </span>
+          )}
+          <label htmlFor="collab-operator-id" className="sr-only">
+            Operador activo
+          </label>
+          <input
+            id="collab-operator-id"
+            type="text"
+            value={operatorId}
+            onChange={(e) => setOperatorId(e.target.value)}
+            className="px-2 py-1 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-900 w-52"
+            placeholder="operador@citedef.gob.ar"
+          />
+        </div>
+      </div>
+
+      {/* PASO 1: Recursos Vivos MCP (Selección Contextual + Bloqueo Exclusivo Multi-Operador) */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
             <Cpu className="w-4 h-4 text-blue-700" aria-hidden="true" />
-            <span>1. Recursos MCP Vivos (rf://hardware/*) — Hacé clic para incluir en selected_ids</span>
+            <span>1. Recursos MCP Vivos (rf://hardware/*) — Selección y Bloqueo Exclusivo</span>
           </h3>
           <span className="text-xs font-mono text-slate-500">
             selected_ids = [{selectedIds.join(', ')}]
@@ -530,57 +756,96 @@ export function CoWorkConsole() {
           {RESOURCE_META.map((item) => {
             const isSelected = selectedIds.includes(item.id);
             const hw = hardware[item.id] || {};
+            const activeLock = locks.find((l) => l.resource_key === item.id);
+            const lockedByMe =
+              activeLock &&
+              activeLock.operator_id === (operatorId.trim() || 'sergio.rago@citedef.gob.ar');
             return (
-              <button
+              <div
                 key={item.id}
-                type="button"
-                onClick={() => toggleResource(item.id)}
-                className={`text-left border rounded-md p-3.5 transition-colors cursor-pointer ${
+                className={`border rounded-md p-3.5 transition-colors flex flex-col justify-between gap-2.5 ${
                   isSelected
                     ? 'border-blue-600 bg-blue-50/60 ring-1 ring-blue-600'
                     : 'border-slate-200 bg-slate-50/40 hover:bg-slate-50'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-mono font-semibold text-blue-700">{item.id}</span>
-                  <span className="text-[11px] font-mono text-slate-500">
-                    {isSelected ? 'SELECCIONADO' : 'Opcional'}
-                  </span>
-                </div>
-                <div className="text-sm font-bold text-slate-900 mt-1">{item.title}</div>
-                <div className="text-[11px] font-mono text-slate-500 truncate">{item.uri}</div>
+                <button
+                  type="button"
+                  onClick={() => toggleResource(item.id)}
+                  className="text-left cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-mono font-semibold text-blue-700">{item.id}</span>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      {isSelected ? 'SELECCIONADO' : 'Opcional'}
+                    </span>
+                  </div>
+                  <div className="text-sm font-bold text-slate-900 mt-1">{item.title}</div>
+                  <div className="text-[11px] font-mono text-slate-500 truncate">{item.uri}</div>
 
-                <div className="mt-2.5 pt-2 border-t border-slate-200/80 text-xs font-mono text-slate-700 space-y-0.5 tabular-nums">
-                  {item.id === 'adf4360-1' && (
-                    <>
-                      <div>f_LO: {String(hw.f_lo_mhz ?? '2400.0')} MHz</div>
-                      <div>N_Latch: {String(hw.n_latch_hex ?? '0x025802')}</div>
-                      <div>A/B: {String(hw.a_counter ?? 0)} / {String(hw.b_counter ?? 600)}</div>
-                    </>
-                  )}
-                  {item.id === 'ad9761' && (
-                    <>
-                      <div>Offset I: {String(hw.dc_offset_i_lsb ?? 0)} LSB</div>
-                      <div>Offset Q: {String(hw.dc_offset_q_lsb ?? 0)} LSB</div>
-                      <div>IQWR: {String(hw.iqwr_polarity ?? 'RISING_EDGE')}</div>
-                    </>
-                  )}
-                  {item.id === 'ad8349' && (
-                    <>
-                      <div>LO Drive: {String(hw.lo_drive_dbm ?? -12)} dBm</div>
-                      <div>Fuga LO: {String(hw.lo_leakage_dbc ?? -22.5)} dBc</div>
-                      <div>EVM: {String(hw.evm_percent ?? 14.8)}%</div>
-                    </>
-                  )}
-                  {item.id === 'nexys2' && (
-                    <>
-                      <div>Baud: {String(hw.baud_ksps ?? 250)} ksps</div>
-                      <div>OSR: {String(hw.oversampling_ratio ?? 10)}x</div>
-                      <div>Margin: {String(hw.timing_margin_ns ?? 22)} ns</div>
-                    </>
-                  )}
+                  <div className="mt-2.5 pt-2 border-t border-slate-200/80 text-xs font-mono text-slate-700 space-y-0.5 tabular-nums">
+                    {item.id === 'adf4360-1' && (
+                      <>
+                        <div>f_LO: {String(hw.f_lo_mhz ?? '2400.0')} MHz</div>
+                        <div>N_Latch: {String(hw.n_latch_hex ?? '0x025802')}</div>
+                        <div>A/B: {String(hw.a_counter ?? 0)} / {String(hw.b_counter ?? 600)}</div>
+                      </>
+                    )}
+                    {item.id === 'ad9761' && (
+                      <>
+                        <div>Offset I: {String(hw.dc_offset_i_lsb ?? 0)} LSB</div>
+                        <div>Offset Q: {String(hw.dc_offset_q_lsb ?? 0)} LSB</div>
+                        <div>IQWR: {String(hw.iqwr_polarity ?? 'RISING_EDGE')}</div>
+                      </>
+                    )}
+                    {item.id === 'ad8349' && (
+                      <>
+                        <div>LO Drive: {String(hw.lo_drive_dbm ?? -12)} dBm</div>
+                        <div>Fuga LO: {String(hw.lo_leakage_dbc ?? -22.5)} dBc</div>
+                        <div>EVM: {String(hw.evm_percent ?? 14.8)}%</div>
+                      </>
+                    )}
+                    {item.id === 'nexys2' && (
+                      <>
+                        <div>Baud: {String(hw.baud_ksps ?? 250)} ksps</div>
+                        <div>OSR: {String(hw.oversampling_ratio ?? 10)}x</div>
+                        <div>Margin: {String(hw.timing_margin_ns ?? 22)} ns</div>
+                      </>
+                    )}
+                  </div>
+                </button>
+
+                <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono text-slate-500 truncate">
+                    {activeLock
+                      ? `Bloq: ${activeLock.operator_id.split('@')[0]}`
+                      : 'Libre'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleLock(item.id)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 text-[10px] font-mono font-semibold rounded border cursor-pointer shrink-0 ${
+                      lockedByMe
+                        ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                        : activeLock
+                          ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                    }`}
+                  >
+                    {lockedByMe ? (
+                      <>
+                        <Unlock className="w-3 h-3" aria-hidden="true" />
+                        <span>Liberar</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3 h-3" aria-hidden="true" />
+                        <span>{activeLock ? 'Ocupado' : 'Bloquear'}</span>
+                      </>
+                    )}
+                  </button>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>
@@ -713,7 +978,7 @@ export function CoWorkConsole() {
                 Revisión Obligatoria Previa a Escritura en {stagedHitl.resource_uri}
               </h3>
               <p className="text-xs text-slate-700 font-mono">
-                Skill cargada: <strong>{stagedHitl.skill_loaded}</strong> ({stagedHitl.token_comparison.progressive_skill_tokens} tok vs {stagedHitl.token_comparison.monolithic_prompt_tokens} monolítico · ahorro {stagedHitl.token_comparison.savings_pct}%) · Tool: <strong>{stagedHitl.mcp_tool}</strong>
+                Skill cargada: <strong>{stagedHitl.skill_loaded} v{stagedHitl.skill_version || '2.0.0'}</strong> (Orq v{stagedHitl.orchestrator_version || '2.1.0'} · {stagedHitl.token_comparison.progressive_skill_tokens} tok vs {stagedHitl.token_comparison.monolithic_prompt_tokens} monolítico · ahorro {stagedHitl.token_comparison.savings_pct}%) · Tool: <strong>{stagedHitl.mcp_tool}</strong>
               </p>
             </div>
 

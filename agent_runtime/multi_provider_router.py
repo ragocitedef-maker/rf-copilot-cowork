@@ -10,8 +10,39 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from openai import OpenAI
+
+ORCHESTRATOR_API_VERSION = "2.1.0"
+REQUIRED_SKILL_MAJOR = 2
+
+
+def _parse_skill_version(skill_md: str) -> str | None:
+    for line in skill_md.splitlines()[:20]:
+        stripped = line.strip()
+        if stripped.startswith("version:"):
+            return stripped.split(":", 1)[1].strip().strip('"\'')
+    return None
+
+
+def _is_skill_version_compatible(version: str | None) -> bool:
+    if not version:
+        return False
+    parts = version.split(".")
+    if len(parts) < 3 or not all(p.isdigit() for p in parts[:3]):
+        return False
+    return int(parts[0]) == REQUIRED_SKILL_MAJOR
+
+
+def _validate_provider_tls(base_url: str, provider_name: str) -> None:
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    is_loopback = host in ("localhost", "127.0.0.1", "::1")
+    if parsed.scheme != "https" and not is_loopback and os.getenv("ALLOW_INSECURE_REMOTE_HTTP", "false").lower() != "true":
+        raise ValueError(
+            f"TLS obligatorio para proveedor remoto '{provider_name}' ({base_url}); solo se permite HTTP en loopback local."
+        )
 
 
 @dataclass
@@ -79,7 +110,13 @@ def load_progressive_skill(selected_ids: list[str], human_intent: str) -> tuple[
         skill_id = "vhdl-timing-verify"
 
     skill_path = Path("skills") / skill_id / "SKILL.md"
-    return skill_id, skill_path.read_text(encoding="utf-8")
+    skill_md = skill_path.read_text(encoding="utf-8")
+    skill_version = _parse_skill_version(skill_md)
+    if not _is_skill_version_compatible(skill_version):
+        raise ValueError(
+            f"Skill '{skill_id}' versión '{skill_version}' incompatible con orquestador {ORCHESTRATOR_API_VERSION} (requiere ^{REQUIRED_SKILL_MAJOR}.0.0)."
+        )
+    return skill_id, skill_md
 
 
 def build_cowork_messages(
@@ -127,6 +164,7 @@ def invoke_with_fallback(
         ):
             attempts.append({"provider": endpoint.name, "status": "skipped_missing_key"})
             continue
+        _validate_provider_tls(endpoint.base_url, endpoint.name)
         model = endpoint.router_model if role == "router" else endpoint.exec_model
         client = OpenAI(base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout_s)
         for use_json_mode in (True, False):

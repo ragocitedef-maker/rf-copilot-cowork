@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { WebSocket, WebSocketServer } from 'ws';
 
 type ResourceKey = 'adf4360-1' | 'ad9761' | 'ad8349' | 'nexys2';
 
@@ -12,6 +13,20 @@ interface CoWorkIntentRequest {
   current_view: string;
   human_intent: string;
   constraints?: Record<string, unknown>;
+  operator_id?: string;
+}
+
+interface ResourceLock {
+  resource_key: ResourceKey;
+  operator_id: string;
+  acquired_at: string;
+  expires_at: string;
+}
+
+interface ConnectedOperator {
+  client_id: string;
+  operator_id: string;
+  connected_at: string;
 }
 
 interface HitlResolveRequest {
@@ -113,6 +128,75 @@ let mcpEnabled = (process.env.MCP_ENABLED || 'true').toLowerCase() === 'true';
 const hitlRequired = (process.env.HITL_REQUIRED || 'true').toLowerCase() !== 'false';
 let liveHardwareState: Record<ResourceKey, Record<string, unknown>> = cloneBaseline();
 const pendingCheckpoints = new Map<string, PendingCheckpoint>();
+const resourceLocks = new Map<ResourceKey, ResourceLock>();
+const connectedOperators = new Map<WebSocket, ConnectedOperator>();
+const LOCK_TTL_MS = 5 * 60 * 1000;
+const ORCHESTRATOR_API_VERSION = '2.1.0';
+const REQUIRED_SKILL_MAJOR = 2;
+const COMPATIBLE_SKILL_RANGE = `^${REQUIRED_SKILL_MAJOR}.0.0`;
+
+function isValidResourceKey(key: string): key is ResourceKey {
+  return key === 'adf4360-1' || key === 'ad9761' || key === 'ad8349' || key === 'nexys2';
+}
+
+function getActiveLock(resourceKey: ResourceKey): ResourceLock | null {
+  const lock = resourceLocks.get(resourceKey);
+  if (!lock) return null;
+  if (Date.parse(lock.expires_at) <= Date.now()) {
+    resourceLocks.delete(resourceKey);
+    return null;
+  }
+  return lock;
+}
+
+function listActiveLocks(): ResourceLock[] {
+  const result: ResourceLock[] = [];
+  for (const key of ['adf4360-1', 'ad9761', 'ad8349', 'nexys2'] as ResourceKey[]) {
+    const lock = getActiveLock(key);
+    if (lock) result.push(lock);
+  }
+  return result;
+}
+
+function parseSkillVersion(skillMarkdown: string): string | null {
+  const frontmatterMatch = skillMarkdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!frontmatterMatch) return null;
+  const verMatch = frontmatterMatch[1].match(/^version:\s*["']?([^"'\r\n]+)["']?/m);
+  return verMatch ? verMatch[1].trim() : null;
+}
+
+function isSkillSemverCompatible(version: string | null): boolean {
+  if (!version) return false;
+  const m = version.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  return Number(m[1]) === REQUIRED_SKILL_MAJOR;
+}
+
+function isTlsAllowed(baseUrl: string): { ok: boolean; reason?: string; isLoopback: boolean } {
+  try {
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    if (parsed.protocol === 'https:') {
+      return { ok: true, isLoopback };
+    }
+    if (parsed.protocol === 'http:' && isLoopback) {
+      return { ok: true, isLoopback: true };
+    }
+    if (process.env.ALLOW_INSECURE_REMOTE_HTTP === 'true' && parsed.protocol === 'http:') {
+      return { ok: true, isLoopback: false };
+    }
+    return {
+      ok: false,
+      isLoopback: false,
+      reason: `TLS obligatorio para endpoints externos (${parsed.protocol}//${host}).`,
+    };
+  } catch {
+    return { ok: false, isLoopback: false, reason: 'URL de proveedor inválida.' };
+  }
+}
+
+let wsBroadcast: (event: string, payload: unknown) => void = () => {};
 
 function readFileSafe(relPath: string): string {
   const fullPath = path.resolve(ROOT_DIR, relPath);
@@ -294,6 +378,16 @@ async function runMultiProviderClassification(params: {
       'Limites: f_PFD<=8MHz, LO<=-10dBm, HITL obligatorio.',
       `Responde solo JSON breve: {"validated_skill":"${skillId}","summary":"<1 oracion>"}`,
     ].join(' ');
+
+    const tlsCheck = isTlsAllowed(ep.baseUrl);
+    if (!tlsCheck.ok) {
+      attempts.push({
+        provider: ep.name,
+        status: `blocked_insecure_transport (${tlsCheck.reason || 'TLS required'})`,
+        model: ep.routerModel,
+      });
+      continue;
+    }
 
     const endpointUrl = `${ep.baseUrl.replace(/\/$/, '')}/chat/completions`;
     const timeoutMs =
@@ -528,6 +622,7 @@ function collectWebPrototypeSources(): Record<string, string> {
     'PRUEBA_4_TRAZABILIDAD_Y_MULTI_IA.md': readFileSafe('PRUEBA_4_TRAZABILIDAD_Y_MULTI_IA.md'),
     'tests/verify_gandalf_4_pruebas.mjs': readFileSafe('tests/verify_gandalf_4_pruebas.mjs'),
     'tests/verify_ollama_live.mjs': readFileSafe('tests/verify_ollama_live.mjs'),
+    'tests/test_mcp_server.py': readFileSafe('tests/test_mcp_server.py'),
     'mcp_server/server.py': readFileSafe('mcp_server/server.py'),
     'agent_runtime/multi_provider_router.py': readFileSafe('agent_runtime/multi_provider_router.py'),
     'schemas/cowork_contracts.json': readFileSafe('schemas/cowork_contracts.json'),
@@ -599,6 +694,11 @@ async function createServer() {
       providers: chain,
       pending_checkpoints_count: pendingCheckpoints.size,
       available_skills: ['spi-pll-config', 'iq-constellation-diag', 'vhdl-timing-verify'],
+      orchestrator_version: ORCHESTRATOR_API_VERSION,
+      compatible_skill_range: COMPATIBLE_SKILL_RANGE,
+      tls_policy: 'TLS 1.2+/1.3 obligatorio en proveedores externos (HTTP solo loopback local)',
+      active_locks_count: listActiveLocks().length,
+      connected_operators_count: connectedOperators.size,
     });
   });
 
@@ -657,12 +757,117 @@ async function createServer() {
   app.get('/api/skills', (_req: Request, res: Response) => {
     const bootstrap = readFileSafe('AGENT_BOOTSTRAP.md');
     const skillIds = ['spi-pll-config', 'iq-constellation-diag', 'vhdl-timing-verify'];
-    const skills = skillIds.map((id) => ({
-      id,
-      path: `skills/${id}/SKILL.md`,
-      content: readFileSafe(`skills/${id}/SKILL.md`),
-    }));
-    res.json({ bootstrap, skills });
+    const skills = skillIds.map((id) => {
+      const content = readFileSafe(`skills/${id}/SKILL.md`);
+      const version = parseSkillVersion(content);
+      return {
+        id,
+        path: `skills/${id}/SKILL.md`,
+        version,
+        compatible: isSkillSemverCompatible(version),
+        content,
+      };
+    });
+    res.json({
+      orchestrator_version: ORCHESTRATOR_API_VERSION,
+      compatible_skill_range: COMPATIBLE_SKILL_RANGE,
+      bootstrap,
+      skills,
+    });
+  });
+
+  app.get('/api/skills/compatibility', (_req: Request, res: Response) => {
+    const skillIds = ['spi-pll-config', 'iq-constellation-diag', 'vhdl-timing-verify'];
+    const report = skillIds.map((id) => {
+      const content = readFileSafe(`skills/${id}/SKILL.md`);
+      const version = parseSkillVersion(content);
+      const compatible = isSkillSemverCompatible(version);
+      return { id, path: `skills/${id}/SKILL.md`, version, compatible, required_range: COMPATIBLE_SKILL_RANGE };
+    });
+    res.json({
+      orchestrator_version: ORCHESTRATOR_API_VERSION,
+      required_range: COMPATIBLE_SKILL_RANGE,
+      all_compatible: report.every((s) => s.compatible),
+      skills: report,
+    });
+  });
+
+  app.get('/api/cowork/locks', (_req: Request, res: Response) => {
+    res.json({
+      locks: listActiveLocks(),
+      operators: Array.from(connectedOperators.values()),
+    });
+  });
+
+  app.post('/api/cowork/locks/acquire', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { resource_key?: string; operator_id?: string };
+    const resourceKey = String(body.resource_key || '');
+    const operatorId = String(body.operator_id || 'sergio.rago@citedef.gob.ar').trim();
+    if (!isValidResourceKey(resourceKey)) {
+      res.status(400).json({ error: 'INVALID_RESOURCE', message: `Recurso inválido: ${resourceKey}` });
+      return;
+    }
+    const existing = getActiveLock(resourceKey);
+    if (existing && existing.operator_id !== operatorId) {
+      res.status(409).json({
+        error: 'RESOURCE_LOCKED',
+        message: `El recurso rf://hardware/${resourceKey} está bloqueado por ${existing.operator_id}.`,
+        lock: existing,
+      });
+      return;
+    }
+    const now = new Date();
+    const lock: ResourceLock = {
+      resource_key: resourceKey,
+      operator_id: operatorId,
+      acquired_at: now.toISOString(),
+      expires_at: new Date(now.getTime() + LOCK_TTL_MS).toISOString(),
+    };
+    resourceLocks.set(resourceKey, lock);
+    appendAuditTrace({
+      timestamp_utc: lock.acquired_at,
+      stage: 'RESOURCE_LOCK_ACQUIRED',
+      checkpoint_id: `lock_${crypto.randomBytes(3).toString('hex')}`,
+      selected_ids: [resourceKey],
+      operator_id: operatorId,
+      reviewed_by: operatorId,
+      status: 'LOCKED',
+      state_hash: sha256Hex(lock),
+    });
+    wsBroadcast('lock:update', { locks: listActiveLocks() });
+    res.json({ ok: true, lock, locks: listActiveLocks() });
+  });
+
+  app.post('/api/cowork/locks/release', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { resource_key?: string; operator_id?: string; force?: boolean };
+    const resourceKey = String(body.resource_key || '');
+    const operatorId = String(body.operator_id || 'sergio.rago@citedef.gob.ar').trim();
+    if (!isValidResourceKey(resourceKey)) {
+      res.status(400).json({ error: 'INVALID_RESOURCE', message: `Recurso inválido: ${resourceKey}` });
+      return;
+    }
+    const existing = getActiveLock(resourceKey);
+    if (existing && existing.operator_id !== operatorId && !body.force) {
+      res.status(409).json({
+        error: 'RESOURCE_LOCKED_BY_OTHER',
+        message: `Solo ${existing.operator_id} puede liberar el bloqueo de rf://hardware/${resourceKey}.`,
+        lock: existing,
+      });
+      return;
+    }
+    resourceLocks.delete(resourceKey);
+    appendAuditTrace({
+      timestamp_utc: new Date().toISOString(),
+      stage: 'RESOURCE_LOCK_RELEASED',
+      checkpoint_id: `ulck_${crypto.randomBytes(3).toString('hex')}`,
+      selected_ids: [resourceKey],
+      operator_id: operatorId,
+      reviewed_by: operatorId,
+      status: 'RELEASED',
+      state_hash: sha256Hex({ resourceKey, released_by: operatorId }),
+    });
+    wsBroadcast('lock:update', { locks: listActiveLocks() });
+    res.json({ ok: true, locks: listActiveLocks() });
   });
 
   app.get('/api/package-sources', (_req: Request, res: Response) => {
@@ -681,6 +886,9 @@ async function createServer() {
     }
     liveHardwareState = cloneBaseline();
     pendingCheckpoints.clear();
+    resourceLocks.clear();
+    wsBroadcast('hardware:updated', { hardware: liveHardwareState });
+    wsBroadcast('lock:update', { locks: [] });
     res.json({
       ok: true,
       hardware: liveHardwareState,
@@ -704,6 +912,7 @@ async function createServer() {
     const selectedIds = Array.isArray(body.selected_ids) ? body.selected_ids.map(String) : [];
     const currentView = String(body.current_view || 'rf_bench_monitor');
     const humanIntent = String(body.human_intent || '').trim();
+    const requestOperatorId = String(body.operator_id || '').trim();
     const constraints =
       body.constraints && typeof body.constraints === 'object' ? body.constraints : {};
 
@@ -716,11 +925,38 @@ async function createServer() {
       return;
     }
 
-    // PRUEBA 2: Selección Contextual -> Carga Progresiva ÚNICA de SKILL.md
+    // Validación de bloqueo concurrente multi-operador
+    if (requestOperatorId) {
+      for (const sid of selectedIds) {
+        if (!isValidResourceKey(sid)) continue;
+        const activeLock = getActiveLock(sid);
+        if (activeLock && activeLock.operator_id !== requestOperatorId) {
+          res.status(409).json({
+            error: 'RESOURCE_LOCKED',
+            message: `Bloqueo concurrente activo: rf://hardware/${sid} está tomado por ${activeLock.operator_id}.`,
+            lock: activeLock,
+          });
+          return;
+        }
+      }
+    }
+
+    // PRUEBA 2: Selección Contextual -> Carga Progresiva ÚNICA de SKILL.md + Validación SemVer
     const selection = selectProgressiveSkill(selectedIds, currentView, humanIntent);
     const skillId = selection.skillId;
     const bootstrapMarkdown = readFileSafe('AGENT_BOOTSTRAP.md');
     const skillMarkdown = readFileSafe(`skills/${skillId}/SKILL.md`);
+    const skillVersion = parseSkillVersion(skillMarkdown);
+    if (!isSkillSemverCompatible(skillVersion)) {
+      res.status(409).json({
+        error: 'SKILL_VERSION_INCOMPATIBLE',
+        message: `Skill '${skillId}' versión '${skillVersion ?? 'sin versión'}' incompatible con orquestador ${ORCHESTRATOR_API_VERSION} (requiere ${COMPATIBLE_SKILL_RANGE}).`,
+        skill_id: skillId,
+        skill_version: skillVersion,
+        orchestrator_version: ORCHESTRATOR_API_VERSION,
+      });
+      return;
+    }
     const skillTokensApprox = Math.max(120, Math.round(skillMarkdown.length / 4));
     const monolithicTokensApprox = 4850;
     const tokensSaved = monolithicTokensApprox - skillTokensApprox;
@@ -1135,16 +1371,17 @@ async function createServer() {
       current_view: currentView,
       human_intent: humanIntent,
       skill_loaded: skillId,
+      skill_version: skillVersion,
       mcp_tool: mcpTool,
       provider_used: providerTrace.provider_used,
       hitl_decision: 'PENDING',
-      operator_id: 'awaiting-human-review',
+      operator_id: requestOperatorId || 'awaiting-human-review',
       status: 'AWAITING_HUMAN_APPROVAL',
       json_patch: jsonPatch,
     });
 
-    res.json({
-      status: 'HITL_INTERRUPT_WAIT',
+    const hitlResponsePayload = {
+      status: 'HITL_INTERRUPT_WAIT' as const,
       ui_component: 'HITL_DIFF_CARD',
       checkpoint_id: checkpointId,
       proposal_id: checkpointId,
@@ -1155,6 +1392,8 @@ async function createServer() {
       },
       resource_uri: checkpoint.resource_uri,
       skill_loaded: skillId,
+      skill_version: skillVersion,
+      orchestrator_version: ORCHESTRATOR_API_VERSION,
       candidate_skills: selection.candidateSkills,
       multi_domain_warning: selection.multiDomainWarning,
       skill_markdown: skillMarkdown,
@@ -1180,7 +1419,10 @@ async function createServer() {
       diff_rows: diffRows,
       json_patch: jsonPatch,
       hardware_mutated: false,
-    });
+    };
+
+    wsBroadcast('hitl:staged', { proposal: hitlResponsePayload });
+    res.json(hitlResponsePayload);
   };
 
   const handleCoworkResolve = (req: Request, res: Response) => {
@@ -1206,7 +1448,6 @@ async function createServer() {
       return;
     }
 
-    pendingCheckpoints.delete(checkpoint.checkpoint_id);
     const decision: 'APPROVE' | 'REJECT' = body.decision
       ? body.decision === 'REJECT'
         ? 'REJECT'
@@ -1214,9 +1455,21 @@ async function createServer() {
       : body.approved === false
         ? 'REJECT'
         : 'APPROVE';
+
     const operatorId = String(
       body.operator_id || body.reviewed_by || 'sergio.rago@citedef.gob.ar',
     );
+    const activeLock = getActiveLock(checkpoint.resource_key);
+    if (activeLock && activeLock.operator_id !== operatorId) {
+      res.status(409).json({
+        error: 'RESOURCE_LOCKED',
+        message: `El recurso rf://hardware/${checkpoint.resource_key} está bloqueado por ${activeLock.operator_id}.`,
+        lock: activeLock,
+      });
+      return;
+    }
+
+    pendingCheckpoints.delete(checkpoint.checkpoint_id);
     const beforeState = { ...liveHardwareState[checkpoint.resource_key] };
 
     if (decision === 'APPROVE') {
@@ -1253,6 +1506,13 @@ async function createServer() {
     };
 
     appendAuditTrace(auditEntry);
+    wsBroadcast('hitl:resolved', {
+      proposal_id: checkpoint.checkpoint_id,
+      decision,
+      operator_id: operatorId,
+      hardware: liveHardwareState,
+      audit_entry: auditEntry,
+    });
 
     res.json({
       status,
@@ -1294,6 +1554,11 @@ async function createServer() {
       state_hash: sha256Hex(liveHardwareState),
     };
     appendAuditTrace(auditEntry);
+    wsBroadcast('killswitch:triggered', {
+      operator_id: operatorId,
+      cleared_checkpoints: clearedCount,
+      audit_entry: auditEntry,
+    });
 
     res.json({
       ok: true,
@@ -1384,8 +1649,67 @@ export class ErrorOverlay extends HTMLElement {}
     });
   }
 
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/cowork' });
+  wsBroadcast = (event: string, payload: unknown) => {
+    const serialized = JSON.stringify({ event, payload, timestamp_utc: new Date().toISOString() });
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(serialized);
+      }
+    }
+  };
+
+  wss.on('connection', (socket, req) => {
+    const url = new URL(req.url || '/ws/cowork', 'http://localhost');
+    const opId = (url.searchParams.get('operator_id') || 'sergio.rago@citedef.gob.ar')
+      .trim()
+      .slice(0, 80);
+    const entry: ConnectedOperator = {
+      client_id: `op_${crypto.randomBytes(3).toString('hex')}`,
+      operator_id: opId || 'sergio.rago@citedef.gob.ar',
+      connected_at: new Date().toISOString(),
+    };
+    connectedOperators.set(socket, entry);
+
+    socket.send(
+      JSON.stringify({
+        event: 'session:init',
+        payload: {
+          client_id: entry.client_id,
+          operators: Array.from(connectedOperators.values()),
+          locks: listActiveLocks(),
+          hardware: liveHardwareState,
+          pending_checkpoints_count: pendingCheckpoints.size,
+        },
+        timestamp_utc: new Date().toISOString(),
+      }),
+    );
+    wsBroadcast('presence:update', { operators: Array.from(connectedOperators.values()) });
+
+    socket.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(String(raw)) as { event?: string; operator_id?: string };
+        if (msg.event === 'operator:identify' && typeof msg.operator_id === 'string') {
+          const clean = msg.operator_id.trim().slice(0, 80);
+          if (clean) {
+            entry.operator_id = clean;
+            connectedOperators.set(socket, entry);
+            wsBroadcast('presence:update', { operators: Array.from(connectedOperators.values()) });
+          }
+        }
+      } catch {
+        // Ignore malformed WS frame
+      }
+    });
+
+    socket.on('close', () => {
+      connectedOperators.delete(socket);
+      wsBroadcast('presence:update', { operators: Array.from(connectedOperators.values()) });
+    });
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`RF-CoPilot Co-Work server listening on http://0.0.0.0:${PORT}`);
+    console.log(`RF-CoPilot Co-Work server listening on http://0.0.0.0:${PORT} (WS /ws/cowork)`);
   });
 }
 

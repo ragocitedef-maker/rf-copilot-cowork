@@ -33,12 +33,26 @@ function getFreePort() {
 
 function startMockMultiProviderGateway() {
   const calls = [];
+  let groqForce429 = false;
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => {
       body += c;
     });
     req.on('end', () => {
+      if (req.url?.startsWith('/__mode/groq429')) {
+        groqForce429 = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ groqForce429 }));
+        return;
+      }
+      if (req.url?.startsWith('/__mode/groq200')) {
+        groqForce429 = false;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ groqForce429 }));
+        return;
+      }
+
       calls.push({ url: req.url, method: req.method });
 
       // Simular Ollama caído / ausente devolviendo 503 o conexión cerrada
@@ -48,10 +62,39 @@ function startMockMultiProviderGateway() {
         return;
       }
 
-      // Simular Groq devolviendo HTTP 429 Rate Limit
+      // Simular Groq devolviendo HTTP 200 (escenario Ollama->Groq) o HTTP 429 (escenario cadena completa)
       if (req.url?.startsWith('/groq')) {
-        res.writeHead(429, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'Rate limit exceeded (429)' } }));
+        if (groqForce429) {
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Rate limit exceeded (429)' } }));
+          return;
+        }
+        let parsed = {};
+        try {
+          parsed = JSON.parse(body || '{}');
+        } catch {
+          parsed = {};
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-gandalf-groq-ok',
+            model: parsed.model || 'llama-3.1-8b-instant',
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    validated_skill: 'spi-pll-config',
+                    summary: 'Failover directo Ollama 503 -> Groq HTTP 200 verificado.',
+                    safety_notes: ['f_PFD <= 8 MHz', 'A < B'],
+                  }),
+                },
+              },
+            ],
+          }),
+        );
         return;
       }
 
@@ -172,8 +215,83 @@ async function main() {
     console.log('✓ PRUEBA 1 APROBADA (HTTP 503 MCP_SERVER_OFFLINE, 0 mutaciones)');
 
     // -------------------------------------------------------------------------
+    // VERIFICACIÓN EXTRA A: Compatibilidad SemVer de Skills (^2.0.0 vs 2.1.0)
+    // -------------------------------------------------------------------------
+    const rCompat = await fetch(`${BASE_URL}/api/skills/compatibility`);
+    const dCompat = await rCompat.json();
+    assert.equal(rCompat.status, 200);
+    assert.equal(dCompat.orchestrator_version, '2.1.0');
+    assert.equal(dCompat.all_compatible, true, 'Todas las SKILL.md deben ser compatibles con ^2.0.0');
+    console.log(
+      `✓ SEMVER OK (Orquestador ${dCompat.orchestrator_version} compatible con ${dCompat.skills.length} SKILL.md)`,
+    );
+
+    // -------------------------------------------------------------------------
+    // VERIFICACIÓN EXTRA B: Failover explícito Ollama 503 -> Groq HTTP 200
+    // -------------------------------------------------------------------------
+    await fetch(`http://127.0.0.1:${gwPort}/__mode/groq200`);
+    const rGroqFailover = await fetch(`${BASE_URL}/cowork/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        selected_ids: ['adf4360-1'],
+        current_view: 'spi_synthesizer',
+        human_intent: 'Probar conmutación automática ante caída de Ollama hacia Groq',
+        constraints: { f_ref_mhz: 10.0, f_lo_target_mhz: 2450.0, pfd_spacing_khz: 250.0, prescaler_p: '16/17' },
+      }),
+    });
+    const dGroqFailover = await rGroqFailover.json();
+    assert.equal(rGroqFailover.status, 200);
+    assert.ok(
+      dGroqFailover.provider_used.startsWith('groq/'),
+      `Esperado failover directo a groq/, recibido ${dGroqFailover.provider_used}`,
+    );
+    assert.ok(
+      dGroqFailover.fallback_attempts.some((a) => a.provider === 'ollama' && String(a.status).includes('503')),
+      'Debe registrar caída de Ollama (503) antes de reconectar a Groq',
+    );
+    assert.equal(dGroqFailover.skill_version, '2.0.0');
+    console.log(
+      `✓ FAILOVER OLLAMA->GROQ OK (${dGroqFailover.fallback_attempts
+        .map((a) => `${a.provider}:${a.status}`)
+        .join(' -> ')} | provider=${dGroqFailover.provider_used})`,
+    );
+
+    // -------------------------------------------------------------------------
+    // VERIFICACIÓN EXTRA C: Bloqueo concurrente multi-operador (HTTP 409)
+    // -------------------------------------------------------------------------
+    const rLockAcq = await fetch(`${BASE_URL}/api/cowork/locks/acquire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resource_key: 'adf4360-1', operator_id: 'op-a@citedef.gob.ar' }),
+    });
+    assert.equal(rLockAcq.status, 200);
+    const rLockBlock = await fetch(`${BASE_URL}/cowork/intent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        selected_ids: ['adf4360-1'],
+        current_view: 'spi_synthesizer',
+        operator_id: 'op-b@citedef.gob.ar',
+        human_intent: 'Intentar sintonizar recurso tomado por otro operador',
+        constraints: { f_lo_target_mhz: 2450.0 },
+      }),
+    });
+    const dLockBlock = await rLockBlock.json();
+    assert.equal(rLockBlock.status, 409, 'Otro operador debe recibir HTTP 409 RESOURCE_LOCKED');
+    assert.equal(dLockBlock.error, 'RESOURCE_LOCKED');
+    const rLockRel = await fetch(`${BASE_URL}/api/cowork/locks/release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resource_key: 'adf4360-1', operator_id: 'op-a@citedef.gob.ar' }),
+    });
+    assert.equal(rLockRel.status, 200);
+    console.log('✓ LOCK MULTI-OPERADOR OK (HTTP 409 RESOURCE_LOCKED verificado y liberado)');
+
+    // -------------------------------------------------------------------------
     // PRUEBA 2 (25 pts) + PRUEBA 4 Multi-Proveedor (HTTP 429 -> OpenRouter OK)
     // -------------------------------------------------------------------------
+    await fetch(`http://127.0.0.1:${gwPort}/__mode/groq429`);
     const rSpi = await fetch(`${BASE_URL}/cowork/intent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -187,6 +305,7 @@ async function main() {
     const dSpi = await rSpi.json();
     assert.equal(rSpi.status, 200);
     assert.equal(dSpi.skill_loaded, 'spi-pll-config');
+    assert.equal(dSpi.skill_version, '2.0.0');
     assert.equal(dSpi.ui_component, 'HITL_DIFF_CARD');
     assert.equal(dSpi.hardware_mutated, false);
     assert.ok(typeof dSpi.react_trace === 'string', 'Debe incluir traza cruda ReAct (Secc. 3.2)');

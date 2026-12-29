@@ -10,18 +10,23 @@ import {
   DEV_TOOLS_COMPARISON_E2,
   EMPIRICAL_SAVINGS_E2,
   ENV_EXAMPLE_E2_TEXT,
+  FALLBACK_OLLAMA_TO_GROQ_LOG_E2,
   FICHA_TECNICA_E2,
   LIVE_OLLAMA_EVIDENCE_E2,
   MCP_SERVER_PYTHON_SNIPPET,
+  MULTI_OPERATOR_COLLAB_E2,
   MULTI_PROVIDER_PYTHON_SNIPPET,
   PROVIDER_MATRIX_E2,
   PRUEBAS_VALIDACION_E2,
+  PYTEST_SUITE_SUMMARY_E2,
   REACT_TRACE_VERBATIM_E2,
   RUBRICA_ENTREGA_2,
   SCHEMA_CONTRACTS_E2_TEXT,
+  SKILL_COMPATIBILITY_POLICY_E2,
   SKILL_IQ_MD_TEXT,
   SKILL_SPI_MD_TEXT,
   SKILL_VHDL_MD_TEXT,
+  SUPPLY_CHAIN_SECURITY_E2,
   ZERO_BLIND_BUTTONS_COMPARISON,
 } from '../data/entrega2Data';
 
@@ -883,7 +888,74 @@ export async function generateEntrega2Pdf(
   });
 
   // =========================================================================
-  // CARILLAS 14–15 · SECCIÓN 8: EVIDENCIA DE LAS 4 PRUEBAS DE VALIDACIÓN
+  // CARILLA 15 · ENDURECIMIENTO POST-DEVOLUCION (5 BRECHAS RESUELTAS)
+  // =========================================================================
+  doc.addPage();
+  y = addSectionHeader(
+    doc,
+    '7.2',
+    'Endurecimiento: Failover Groq, SemVer, TLS/Vault, WebSockets y Suite pytest',
+  );
+  y = addCodeBlock(
+    doc,
+    'Escenario Verificado: Caida de Ollama (HTTP 503) -> Conmutacion Automatica a Groq (HTTP 200)',
+    FALLBACK_OLLAMA_TO_GROQ_LOG_E2,
+    y,
+    12,
+  );
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Versionado Semantico de Skills (Orquestador v2.1.0, rango ^2.0.0)', 18, y + 1);
+  autoTable(doc, {
+    startY: y + 3,
+    margin: { left: 18, right: 18 },
+    theme: 'grid',
+    headStyles: { fillColor: [30, 58, 138], textColor: 255, fontSize: 7.2 },
+    bodyStyles: { fontSize: 7.0, textColor: [30, 41, 59], cellPadding: 1.8, overflow: 'linebreak' },
+    columnStyles: { 0: { cellWidth: 62, fontStyle: 'bold' }, 1: { cellWidth: 34 }, 2: { cellWidth: 78 } },
+    head: [['Componente / Archivo', 'Version', 'Regla de Compatibilidad']],
+    body: SKILL_COMPATIBILITY_POLICY_E2.map((s) => [s.componente, s.version, s.regla]),
+  });
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 4;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Seguridad de Cadena de Suministro (TLS 1.2+/1.3 y Secret Managers)', 18, y + 1);
+  autoTable(doc, {
+    startY: y + 3,
+    margin: { left: 18, right: 18 },
+    theme: 'grid',
+    headStyles: { fillColor: [159, 18, 57], textColor: 255, fontSize: 7.2 },
+    bodyStyles: { fontSize: 6.9, textColor: [30, 41, 59], cellPadding: 1.8, overflow: 'linebreak' },
+    columnStyles: { 0: { cellWidth: 50, fontStyle: 'bold' }, 1: { cellWidth: 124 } },
+    head: [['Control de Seguridad', 'Implementacion Verificada']],
+    body: SUPPLY_CHAIN_SECURITY_E2.map((s) => [s.control, s.implementacion]),
+  });
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 35) + 4;
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Colaboracion Multi-Operador (/ws/cowork) y Suite Python (pytest / unittest)', 18, y + 1);
+  autoTable(doc, {
+    startY: y + 3,
+    margin: { left: 18, right: 18 },
+    theme: 'grid',
+    headStyles: { fillColor: [15, 23, 42], textColor: 255, fontSize: 7.2 },
+    bodyStyles: { fontSize: 6.9, textColor: [30, 41, 59], cellPadding: 1.8, overflow: 'linebreak' },
+    columnStyles: { 0: { cellWidth: 50, fontStyle: 'bold' }, 1: { cellWidth: 124 } },
+    head: [['Capa / Suite', 'Comportamiento Auditado']],
+    body: [
+      ...MULTI_OPERATOR_COLLAB_E2.map((m) => [m.capa, m.detalle]),
+      ['Suite Python (pytest/unittest)', PYTEST_SUITE_SUMMARY_E2],
+    ],
+  });
+
+  // =========================================================================
+  // CARILLAS 16–17 · SECCIÓN 8: EVIDENCIA DE LAS 4 PRUEBAS DE VALIDACIÓN
   // =========================================================================
   doc.addPage();
   y = addSectionHeader(doc, '8', 'Protocolo y Evidencia Verificada de las 4 Pruebas de Validación');
@@ -1016,8 +1088,9 @@ export async function generateEntrega2Pdf(
 |-- schemas/cowork_contracts.json       (Contratos UI, JSON Patch RFC 6902)
 |-- skills/{spi-pll-config,iq-constellation-diag,vhdl-timing-verify}/SKILL.md
 |-- mcp_server/server.py                (FastMCP Resources + Pydantic Tools)
-|-- agent_runtime/multi_provider_router.py
-\\-- tests/verify_gandalf_4_pruebas.mjs  (Suite 4 pruebas + HTTP 429->200)`,
+|-- agent_runtime/multi_provider_router.py (SemVer ^2.0.0 + TLS obligatorio)
+|-- tests/test_mcp_server.py               (Suite pytest/unittest FastMCP)
+\\-- tests/verify_gandalf_4_pruebas.mjs     (4 pruebas + 503->Groq + 429->OR + Locks)`,
     y,
     18,
   );
@@ -1070,7 +1143,7 @@ export async function generateEntrega2Pdf(
     ],
   });
 
-  // Encabezado y pie uniforme en todas las páginas (19 páginas dentro de 15–20 carillas)
+  // Encabezado y pie uniforme en todas las páginas (20 páginas exactas dentro de 15-20 carillas)
   const totalPages = doc.getNumberOfPages();
   for (let i = 1; i <= totalPages; i++) {
     doc.setPage(i);

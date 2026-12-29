@@ -9,18 +9,23 @@ import {
   DEV_TOOLS_COMPARISON_E2,
   EMPIRICAL_SAVINGS_E2,
   ENV_EXAMPLE_E2_TEXT,
+  FALLBACK_OLLAMA_TO_GROQ_LOG_E2,
   FICHA_TECNICA_E2,
   LIVE_OLLAMA_EVIDENCE_E2,
   MCP_SERVER_PYTHON_SNIPPET,
+  MULTI_OPERATOR_COLLAB_E2,
   MULTI_PROVIDER_PYTHON_SNIPPET,
   PROVIDER_MATRIX_E2,
   PRUEBAS_VALIDACION_E2,
+  PYTEST_SUITE_SUMMARY_E2,
   REACT_TRACE_VERBATIM_E2,
   RUBRICA_ENTREGA_2,
   SCHEMA_CONTRACTS_E2_TEXT,
+  SKILL_COMPATIBILITY_POLICY_E2,
   SKILL_IQ_MD_TEXT,
   SKILL_SPI_MD_TEXT,
   SKILL_VHDL_MD_TEXT,
+  SUPPLY_CHAIN_SECURITY_E2,
   ZERO_BLIND_BUTTONS_COMPARISON,
 } from '../data/entrega2Data';
 import { downloadEntrega2ZipPackage } from '../utils/exportEntrega2Zip';
@@ -70,7 +75,7 @@ export function Entrega2View() {
               <span aria-hidden="true">·</span>
               <span>Laboratorio de Comunicaciones y Telemetría de CITEDEF</span>
               <span aria-hidden="true">·</span>
-              <span>Informe 19 carillas A4 + Paquete Técnico (.zip)</span>
+              <span>Informe 20 carillas A4 + Paquete Técnico (.zip)</span>
             </div>
           </div>
 
@@ -546,6 +551,100 @@ export function Entrega2View() {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      {/* SECCIÓN 7 · MEJORAS VERIFICADAS TRAS DEVOLUCIÓN DOCENTE (84 -> 100) */}
+      <section className="bg-white border border-slate-200 rounded-md p-8 md:p-10 space-y-6 print-flat">
+        <header className="border-b border-slate-200 pb-4">
+          <div className="text-xs font-mono uppercase tracking-wider text-blue-700">
+            Endurecimiento Post-Devolución (5 Brechas Resueltas)
+          </div>
+          <h2 className="text-2xl font-bold text-slate-900 mt-1">
+            Suite Python (pytest), Failover Ollama→Groq, SemVer, TLS/Vault y WebSockets
+          </h2>
+        </header>
+
+        <div className="space-y-2">
+          <h3 className="text-sm font-bold text-slate-900">
+            1. Escenario de Caída de Ollama → Conmutación Automática a Groq (Log Verbatim)
+          </h3>
+          <pre className="p-4 bg-slate-900 text-slate-100 rounded-md text-xs font-mono whitespace-pre-wrap leading-relaxed">
+            {FALLBACK_OLLAMA_TO_GROQ_LOG_E2}
+          </pre>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-slate-900">
+              2. Versionado Semántico de Skills (Orquestador v2.1.0)
+            </h3>
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-300 uppercase tracking-wider text-slate-500">
+                  <th className="py-1.5 pr-3 font-semibold">Componente</th>
+                  <th className="py-1.5 pr-3 font-semibold">Versión</th>
+                  <th className="py-1.5 font-semibold">Compatibilidad</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 text-slate-700">
+                {SKILL_COMPATIBILITY_POLICY_E2.map((row) => (
+                  <tr key={row.componente}>
+                    <td className="py-2 pr-3 font-mono text-[11px] font-semibold text-slate-900">
+                      {row.componente}
+                    </td>
+                    <td className="py-2 pr-3 font-mono text-[11px]">{row.version}</td>
+                    <td className="py-2 text-[11px]">{row.regla}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-slate-900">
+              3. Seguridad de Cadena de Suministro (TLS + Secret Managers)
+            </h3>
+            <table className="w-full text-left border-collapse text-xs">
+              <tbody className="divide-y divide-slate-200 text-slate-700">
+                {SUPPLY_CHAIN_SECURITY_E2.map((row) => (
+                  <tr key={row.control}>
+                    <td className="py-2 pr-3 font-semibold text-slate-900 align-top w-44">
+                      {row.control}
+                    </td>
+                    <td className="py-2 text-[11px] leading-relaxed">{row.implementacion}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-2 border-t border-slate-200">
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-slate-900">
+              4. Colaboración Multi-Operador en Tiempo Real (WebSocket /ws/cowork)
+            </h3>
+            <table className="w-full text-left border-collapse text-xs">
+              <tbody className="divide-y divide-slate-200 text-slate-700">
+                {MULTI_OPERATOR_COLLAB_E2.map((row) => (
+                  <tr key={row.capa}>
+                    <td className="py-2 pr-3 font-semibold text-slate-900 w-44">{row.capa}</td>
+                    <td className="py-2 text-[11px]">{row.detalle}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-slate-900">
+              5. Pruebas Automatizadas Python (FastMCP + Pydantic)
+            </h3>
+            <div className="border border-slate-200 bg-slate-50 rounded-md p-4 text-xs text-slate-700 leading-relaxed">
+              {PYTEST_SUITE_SUMMARY_E2}
+            </div>
           </div>
         </div>
       </section>
